@@ -554,7 +554,7 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 | `accuracy` | `AccuracyConfig` | `BALANCED` profile | The accuracy meter — see [§5.6](#56-accuracyconfig) |
 | `distanceFilterM` | `Float` | `0f` | **Must stay 0.** A non-zero OS distance filter generates stationary drift; all thinning is done in software |
 | `intervalMs` | `Long` | `60_000` | Requested sampling interval |
-| `fastestIntervalMs` | `Long` | `30_000` | Fastest the OS may deliver. Must be ≤ `intervalMs` |
+| `fastestIntervalMs` | `Long` | `30_000` | Fastest the OS may deliver, fixes computed for other apps' requests included. Must be ≤ `intervalMs`. On the parked tier the floor is the parked interval instead |
 | `maxUpdateDelayMs` | `Long` | `60_000` | OS batching window |
 | `maxFixAgeMs` | `Long` | `10_000` | Older fixes are treated as stale |
 | `deliveryStalenessMs` | `Long` | `60_000` | Delivery-gap threshold |
@@ -575,28 +575,22 @@ Builder methods for the whole blocks: `.geolocation()`, `.motion()`, `.service()
 | Value | Behaviour |
 |---|---|
 | `CONTINUOUS` | Stream at `intervalMs` always; the filter does all thinning. Highest fidelity, highest battery |
-| `ADAPTIVE` | Stream while moving with adaptive cadence; heartbeat-only while stationary (default) |
 | `ADAPTIVE` | Stream while moving with adaptive cadence; slowed to `stationaryIntervalMs` while parked, with the filter keeping only the heartbeat (default) |
 | `MOTION_ONLY` | Location fully off while stationary. Lowest battery, coarsest stop timing |
 
-**When each tier is in force** (fastest wins: navigation → turn burst → vehicular → base):
 **When each tier is in force** (fastest wins: navigation → turn burst → vehicular → base → parked):
 
 | Tier | Raised by | Dropped by |
 |---|---|---|
-| vehicular | A fix reporting **≥ 2.5 m/s** — the same threshold the turn burst and the gyroscope use. Not the `MOVING` motion state: walking is moving and is not vehicular | `STOP_PENDING` — the moment fixes stop reporting movement, not `stopTimeoutMin` later |
+| vehicular | A fix reporting **≥ 2.5 m/s** — the same threshold the turn burst and the gyroscope use. Not the `MOVING` motion state: walking is moving and is not vehicular | `STOP_PENDING` — the moment fixes stop reporting movement, not `stopTimeoutMin` later. Also `stopTimeoutMin` without leaving `stationaryRadiusM`, for a stop the motion state never notices |
 | turn burst | `TurnDetector` (GNSS heading) or `GyroTurnMonitor` (yaw rate), whichever sees the corner first | Both releasing it, or a stop |
 | parked (`ADAPTIVE` only) | `STATIONARY`; or `stopTimeoutMin` with no movement since the session opened (a session started, or revived after an OEM kill, at a desk never reaches `STATIONARY`) | `MOVING` — significant motion, activity recognition, the stationary geofence, or a parked fix that reads as moving. Any faster tier also outranks it while in force |
 
 A tier dropped at `STOP_PENDING` is *parked*, not forgotten: pulling away restores it on the
 `MOVING` transition rather than waiting for another fix to measure speed. A committed stop
-(`STATIONARY`) clears the claim, so whatever moves next earns the tier from speed again.
+(`STATIONARY`) clears the claim, so whatever moves next earns the tier from speed again. So does
+a tier dropped for staying inside `stationaryRadiusM`.
 
-The battery difference between the three modes is mostly *not* the interval — it is whether
-the location stream stays registered while the device is parked. `ADAPTIVE` keeps it registered
-and lets the filter thin, because the heartbeat is what recovers a device whose wake paths
-all failed; `MOTION_ONLY` genuinely unregisters it. A phone parked for eight hours costs
-near zero on the third and a full day of radio duty on the first two.
 The battery difference between the three modes is mostly whether the location stream keeps
 sampling while the device is parked. `CONTINUOUS` keeps it at `intervalMs`. `ADAPTIVE` keeps
 it registered but slowed to `stationaryIntervalMs` (five minutes by default), because the
@@ -625,8 +619,6 @@ Builder: `.trackingMode()`, `.provider()`, `.desiredAccuracy()`, `.accuracy()`,
 `.accuracyProfile()`, `.maxAccuracyMeters()`, `.recoveryTrustMeters()`, `.intervalMs()`,
 `.fastestIntervalMs()`, `.maxUpdateDelayMs()`, `.maxFixAgeMs()`, `.adaptiveCadence()`,
 `.vehicularIntervalMs()`, `.turnBurst()`, `.turnBurstIntervalMs()`, `.navigationMode()`,
-`.navigationIntervalMs()`, `.navigationFastestIntervalMs()`, `.oneShotTimeoutMs()`,
-`.mockLocationPolicy()`.
 `.navigationIntervalMs()`, `.navigationFastestIntervalMs()`, `.stationaryIntervalMs()`,
 `.stationaryAccuracy()`, `.oneShotTimeoutMs()`, `.mockLocationPolicy()`.
 
@@ -684,7 +676,6 @@ Builder: `.useSignificantMotion()`, `.useStepCorroboration()`, `.useGyroTurnPred
 | `backstopIntervalMin` | `Int` | `15` | WorkManager backstop period |
 | `deadTrackerMovingMin` | `Int` | `30` | Minutes with no fix while moving before declaring the tracker dead |
 | `deadTrackerStationaryMin` | `Int` | `60` | Same, while stationary |
-| `wakeLockMs` | `Long` | `20_000` | Wake-lock hold during a capture burst |
 | `wakeLockMs` | `Long` | `20_000` | Wake-lock hold per delivered fix (`WakeLockPolicy.PER_FIX`), **capped at a third of the fix's cadence tier** (never below 2 s) — 4 s at the 12 s vehicular tier, 5 s at a 15 s base. Without the cap any tier faster than the hold kept the CPU awake continuously. One-shot and backstop fixes keep the full value |
 | `notificationTitle` | `String` | `"Tracking active"` | Foreground notification title. **Never overridden** — the sync diagnostic below cannot take this slot |
 | `notificationText` | `String` | `"Recording your location"` | Foreground notification body |
@@ -696,6 +687,9 @@ Builder: `.useSignificantMotion()`, `.useStepCorroboration()`, `.useGyroTurnPred
 | `recoveryNotificationText` | `String` | `"Tap to resume location tracking"` | Tap-to-resume body |
 | `recoveryNotificationChannelId` | `String` | `"trackit_recovery"` | Channel id (`IMPORTANCE_DEFAULT`, separate from the quiet ongoing channel) |
 | `recoveryNotificationChannelName` | `String` | `"Tracking alerts"` | Channel name shown in system settings |
+| `showBatterySaverWarning` | `Boolean` | `true` | While `ProviderState.locationPowerSaveMode` is `GPS_DISABLED_WHEN_SCREEN_OFF`, `ALL_DISABLED_WHEN_SCREEN_OFF` or `THROTTLE_REQUESTS_WHEN_SCREEN_OFF`, the ongoing notification's body becomes `batterySaverWarningText`, and a tap on the body or on the button opens Battery Saver settings (the Settings root on a device without that page). Removed as soon as the mode clears. The title is untouched, the channel stays `IMPORTANCE_LOW`, and the warning outranks the sync status line. Each change is logged as a `Diagnostic`. See below |
+| `batterySaverWarningText` | `String` | `"Battery Saver is limiting location while the screen is off. Turn it off to record your full route."` | Warning body |
+| `batterySaverActionLabel` | `String` | `"Turn off Battery Saver"` | Button label. The button opens the settings page; it cannot switch battery saver off itself |
 | `showSyncStatusInNotification` | `Boolean` | `false` | **Diagnostic — leave off in a shipping app.** Layers a live upload-queue line onto the subtitle and body while tracking; the title is untouched. See below |
 | `syncNotificationSubText` | `String?` | `null` | The **subtitle** shown beside `notificationTitle` while the sync line is on screen. `null` = no subtitle. Rendered with `setSubText`; never replaces the title |
 | `syncNotificationText` | `String` | `"unsynced {pending} · last upload {age}"` | The sync line template. See the token table below. Ignored unless `showSyncStatusInNotification` is on |
@@ -705,10 +699,18 @@ Builder: `.foregroundService()`, `.stopOnTerminate()`, `.startOnBoot()`, `.healt
 `.watchdogIntervalMs()`, `.watchdogThrottleMs()`, `.backstopIntervalMin()`,
 `.deadTrackerMovingMin()`, `.deadTrackerStationaryMin()`, `.wakeLockMs()`,
 `.notification(title, text)`, `.notificationChannel(id, name)`, `.notificationSmallIconResName()`,
-`.showSyncStatusInNotification()`, `.syncNotification(subText, text)`.
 `.showRecoveryNotification()`, `.recoveryNotification(title, text)`,
-`.recoveryNotificationChannel(id, name)`, `.showSyncStatusInNotification()`, `.syncNotification(subText, text)`,
-`.powerReportIntervalMin()`.
+`.recoveryNotificationChannel(id, name)`, `.showBatterySaverWarning()`, `.batterySaverWarning(text, actionLabel)`,
+`.showSyncStatusInNotification()`, `.syncNotification(subText, text)`, `.powerReportIntervalMin()`.
+
+**Why the battery-saver warning is on by default.** On many ROMs, Samsung's among them,
+battery saver switches GPS off whenever the screen is off, and no app can opt out: the bypass
+is a system-only permission. Fused location then has only Wi-Fi and cell positions to give,
+the accuracy gates reject them, and the route is drawn as a straight line between fixes taken
+with the screen on. Only the user can turn battery saver off, so the SDK says so where the user
+looks. A host that already warns in its own UI can turn it off with
+`.showBatterySaverWarning(false)`, and should translate the wording with
+`.batterySaverWarning(text, actionLabel)` otherwise.
 
 #### The upload-status notification
 
@@ -849,7 +851,6 @@ val tracker = Tracker.getInstance(context)   // @JvmStatic, idempotent, thread-s
 | `stop` | `suspend fun stop(): TrackerResult<TrackSession?>` | Closes the open session |
 | `state` | `val state: StateFlow<TrackerState>` | Coarse lifecycle state |
 | `events` | `val events: SharedFlow<TrackerEvent>` | Replay 0, unlimited subscribers |
-| `wake` | `@JvmStatic @WorkerThread fun Tracker.wake(context: Context): WakeResult` | **Static, on the companion.** Remote wake for a high-priority FCM message — forces a fix and an upload if the service is alive, restarts it if a session is open and the service is dead, does nothing otherwise. Safe in a cold process and before `ready()`. See [§12.4](#124-remote-wake--fcm) |
 | `wake` | `@JvmStatic @WorkerThread fun Tracker.wake(context: Context): WakeResult` | **Static, on the companion.** Remote wake for a high-priority FCM message — requests an upload, plus a forced fix unless the stream is already delivering, if the service is alive; restarts it if a session is open and the service is dead, does nothing otherwise. Safe in a cold process and before `ready()`. See [§12.4](#124-remote-wake--fcm) |
 
 ### 6.2 Location
@@ -1042,7 +1043,6 @@ can report location enabled with GPS switched off, and the master switch is what
 devices while network positioning does not, so it explains a track that degrades to GPS-only
 or stops indoors rather than justifying a refusal to start.
 
-Both are emitted on change through `TrackerEvent.ProviderChange`, like the rest of this
 `locationPowerSaveMode` is what battery saver does to location
 (`PowerManager.getLocationPowerSaveMode()`), and it is the OEM's choice: `NO_CHANGE`,
 `GPS_DISABLED_WHEN_SCREEN_OFF`, `ALL_DISABLED_WHEN_SCREEN_OFF`, `FOREGROUND_ONLY`,
@@ -1072,7 +1072,6 @@ sealed interface TrackerResult<out T> {
 | `COARSE_ONLY` | Approximate-only access defeats the pipeline's gates |
 | `LOCATION_DISABLED` | GPS and network providers both off |
 | `PLAY_SERVICES_UNAVAILABLE` | Fused provider unavailable — switch to `GPS_ONLY` |
-| `FGS_START_REFUSED` | The OS refused the foreground service start |
 | `FGS_START_REFUSED` | The OS refused the foreground service start. With a session open the SDK posts a tap-to-resume notification (`showRecoveryNotification`) |
 | `NOTIFICATION_HIDDEN` | The foreground notification is not visible |
 | `FIX_TIMEOUT` | No usable fix within `oneShotTimeoutMs` |
@@ -1203,7 +1202,6 @@ data class PointQuery(
 | `PowerSource` | `NONE`, `AC`, `USB`, `WIRELESS`, `DOCK`, `UNKNOWN` |
 | `MotionQuality` | `FULL`, `DEGRADED`, `POOR` |
 | `GeofenceTransition` | `ENTER`, `EXIT` |
-| `WakeResult` | `ALIVE`, `REVIVED`, `REFUSED`, `NO_SESSION`, `DISABLED`, `DISPATCHED`, `TIMED_OUT` — see [§12.4](#124-remote-wake--fcm) |
 | `WakeResult` | `ALIVE`, `REVIVED`, `REFUSED`, `NO_SESSION`, `DISABLED`, `DISPATCHED`, `TIMED_OUT`, `LOCATION_OFF` — see [§12.4](#124-remote-wake--fcm) |
 
 `ActivityType` is **enrichment only, never a capture gate** — some devices report entire
@@ -1655,10 +1653,8 @@ class AppMessagingService : FirebaseMessagingService() {
 
 | `WakeResult` | Meaning |
 |---|---|
-| `ALIVE` | The service was running. A fix and an upload drain were requested |
 | `ALIVE` | The service was running. An upload drain was requested, and a forced fix too — unless the stream had already delivered within its own interval, in which case the fix is skipped (the stream's own fix covers it; counted as `remoteWakeOneShotsSkipped` in [`PowerReported`](#71-trackerevent--the-event-flow)) |
-| `REVIVED` | A session was open with no service behind it; the service was started |
-| `REFUSED` | The platform refused the start. The SDK's counted restore path is queued and retries with backoff |
+| `REVIVED` | A session was open with nothing recording it, and capture was brought back: the service was started, or the service was already up with no capture behind it (an OEM kill whose sticky restart left the pipeline down) and capture was restarted |
 | `REFUSED` | The platform refused the start — at `startForegroundService`, or at the service's own `startForeground` inside the wake window. The SDK's counted restore path is queued and retries with backoff |
 | `LOCATION_OFF` | A session is open but location services are off. No fix was requested and no service started (a running one is left as it is and resumes capture by itself); queued uploads were still drained. **Stop pushing this device** until it next reports a point — a push cannot turn location back on |
 | `NO_SESSION` | No session is open. Nothing was started — **a wake never starts a session** |
@@ -2588,7 +2584,7 @@ with no `log()` call from you:
 API_CALL        POST /verify -> HTTP 200 in 617ms, 352 bytes
 API_CALL        verdict ACTIVE valid=true ttl=21600s -> carry on
 SyncScheduler   Sync trigger registered
-LocationStream  Provider went quiet for 94s — restarting the request
+HealthLoop      Stream stall (MOVING): no stream fix for 94 s (limit 68 s, cadence 4 s), newest fix 94 s old, last callback 92 s ago; re-registering, attempt 1
 ```
 
 They arrive as `LogType.MESSAGE`, the same type as your own lines, with the SDK's tag naming
@@ -3443,6 +3439,7 @@ These exact strings appear on `TrackPoint.acceptReason`, `RawPoint.reason` and
 | Constant | String |
 |---|---|
 | `INIT` | `Init` |
+| `INIT_HELD` | `Init Held` |
 | `RESUME` | `Resume` |
 | `BURST` | `Burst` |
 | `NLP_FALLBACK` | `NLP Fallback` |
@@ -3749,9 +3746,10 @@ fire and the runtime waiver already applies.
 | Integrity findings never appear | The host app is debuggable, so the layer is waived | Expected. Check `IntegrityReport.waived`; exercise the layer in a release build |
 | `assembleRelease` fails on `FieldTrackSecurityDisabled` | A release source set disables the integrity layer | Move the override to `src/debug/` ([§20.6](#206-build-time-checks)) |
 | Live map jumps backwards | Drawing a stale frame | Drop any `LiveTrackUpdate` whose `sequence` is not newer than the last drawn |
+| A straight line at the very start of a session, from a spot the device never was | Fixed. A cold receiver's first fix, often a Wi-Fi or cell centroid, was stored as `Init` unchecked and became the track's first vertex | Update the SDK. A first fix worse than `accuracyRecoveryTrust` is now held as `Init Held`, for at most `maxHardRejectRun` fixes. Confirm on an old build: the session's first point has `accuracy` over 25 m with `hasSpeed` and `hasBearing` both false |
 | Long straight lines on the map, with nothing recorded in between | The process was frozen, killed or in Doze. Look in the device log for `ProcessExit` (`o-kill`, `PACKAGE_UPDATED`) and gaps between `DEVICE_LOCATION` re-inits | Exempt the app from battery optimisation and enable the OEM auto-launch toggle; wire remote wake ([§12.4](#124-remote-wake--fcm)); draw time gaps as breaks on your map, not as travel |
 | `unknown_geofence:fieldtrack-stationary`, then minutes with no points while driving | Fixed. The stationary wake fence could stay registered with Play Services after the SDK lost its record of it, and the exit was dropped | Update the SDK. The exit now wakes tracking whether or not the record exists ([§11](#11-geofences)) |
 | Server sends idle pushes but `last_seen` never moves | Nothing on the device handles them, the message has a `notification` block, or it is not high priority | Handle it with `Tracker.wake()` and send data-only, high-priority messages ([§12.4](#124-remote-wake--fcm)) |
+| `remote wake: ALIVE` on every push, power reports read `cadence off`, no `capture resumed` after a `ProcessExit` | Fixed. The sticky restart after an OEM kill brought the service back without its capture, and nothing retried the resume | Update the SDK. The health loop and `Tracker.wake()` now resume capture; look for `Capture pipeline missing …` and `capture resumed for session … by the health check` / `by the remote wake` lines, and `remote wake: REVIVED` |
 | `remote wake: NO_SESSION` in the log | The push arrived, but no session was open on the device | Expected after end-of-day or a sign-out. Stop pushing to that device |
 | `remote wake: REFUSED` in the log | The platform refused the foreground-service start — usually a normal-priority message, or an OEM rule | Confirm `"priority": "high"`. The SDK retries on its own restore path |
-
